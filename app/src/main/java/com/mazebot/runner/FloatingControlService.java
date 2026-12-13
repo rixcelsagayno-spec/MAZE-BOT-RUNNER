@@ -1,13 +1,13 @@
-
 package com.mazebot.runner;
 
 import android.app.Service;
 import android.content.Intent;
+import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.provider.Settings;
-import android.net.Uri;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -15,16 +15,19 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.graphics.Color;
 
 public class FloatingControlService extends Service {
 
     private WindowManager windowManager;
     private LinearLayout panel;
-    private WindowManager.LayoutParams panelParams;
+    private TextView dragHandle;
     private SelectionOverlayView selectionView;
+
+    private WindowManager.LayoutParams panelParams;
     private WindowManager.LayoutParams selectionParams;
+
     private boolean adjusting = false;
+    private boolean minimized = false;
 
     @Override
     public void onCreate() {
@@ -45,6 +48,7 @@ public class FloatingControlService extends Service {
         windowManager = (WindowManager)
                 getSystemService(WINDOW_SERVICE);
 
+        createPanel();
         showPanel();
     }
 
@@ -65,28 +69,35 @@ public class FloatingControlService extends Service {
         );
     }
 
-    private void showPanel() {
+    private void createPanel() {
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(16, 12, 16, 12);
+        panel.setPadding(12, 8, 12, 8);
         panel.setBackgroundColor(Color.rgb(30, 35, 45));
 
-        TextView title = new TextView(this);
-        title.setText("MAZE BOT RUNNER");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(16);
-        panel.addView(title);
+        dragHandle = new TextView(this);
+        dragHandle.setText("MAZE BOT RUNNER  -  DRAG HERE");
+        dragHandle.setTextColor(Color.WHITE);
+        dragHandle.setTextSize(14);
+        dragHandle.setPadding(8, 12, 8, 12);
+
+        setupDragging();
+        panel.addView(dragHandle);
 
         addButton("START BOT", v -> {
-            if (adjusting) hideSelection();
-            // Bot activation will be connected to BotController.
+            if (adjusting) {
+                hideSelection();
+            }
+            // BotController connection comes next.
         });
 
         addButton("STOP BOT", v -> {
-            // Stop command will be connected to BotController.
+            // BotController stop connection comes next.
         });
 
         addButton("ADJUST AREA", v -> showSelection());
+
+        addButton("DONE", v -> hideSelection());
 
         addButton("MINIMIZE", v -> minimizePanel());
 
@@ -98,8 +109,10 @@ public class FloatingControlService extends Service {
         panelParams.gravity = Gravity.TOP | Gravity.START;
         panelParams.x = 30;
         panelParams.y = 120;
+    }
 
-        panel.setOnTouchListener(new View.OnTouchListener() {
+    private void setupDragging() {
+        dragHandle.setOnTouchListener(new View.OnTouchListener() {
             private int startX;
             private int startY;
             private float touchX;
@@ -113,30 +126,43 @@ public class FloatingControlService extends Service {
                         startY = panelParams.y;
                         touchX = event.getRawX();
                         touchY = event.getRawY();
-                        return false;
+                        return true;
 
                     case MotionEvent.ACTION_MOVE:
                         panelParams.x = startX
                                 + (int) (event.getRawX() - touchX);
                         panelParams.y = startY
                                 + (int) (event.getRawY() - touchY);
-                        windowManager.updateViewLayout(
-                                panel, panelParams);
+
+                        if (panel.getParent() != null) {
+                            windowManager.updateViewLayout(
+                                    panel, panelParams);
+                        }
+                        return true;
+
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
                         return true;
                 }
                 return false;
             }
         });
-
-        windowManager.addView(panel, panelParams);
     }
 
-    private void addButton(String label,
-                           View.OnClickListener listener) {
+    private void addButton(
+            String label,
+            View.OnClickListener listener) {
+
         Button button = new Button(this);
         button.setText(label);
         button.setOnClickListener(listener);
         panel.addView(button);
+    }
+
+    private void showPanel() {
+        if (panel == null || panel.getParent() != null) return;
+
+        windowManager.addView(panel, panelParams);
     }
 
     private void showSelection() {
@@ -150,15 +176,20 @@ public class FloatingControlService extends Service {
         );
 
         selectionParams.gravity = Gravity.TOP | Gravity.START;
-        selectionParams.flags =
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
 
         try {
             windowManager.addView(selectionView, selectionParams);
             adjusting = true;
+
+            // Re-add panel last so it stays above the selection overlay.
+            if (panel.getParent() != null) {
+                windowManager.removeView(panel);
+                windowManager.addView(panel, panelParams);
+            }
+
         } catch (Exception e) {
             selectionView = null;
+            adjusting = false;
         }
     }
 
@@ -168,58 +199,71 @@ public class FloatingControlService extends Service {
                 windowManager.removeView(selectionView);
             } catch (Exception ignored) {
             }
+
             selectionView = null;
         }
+
         adjusting = false;
     }
 
     private void minimizePanel() {
-        if (panel == null) return;
+        if (panel == null || minimized) return;
 
         panel.removeAllViews();
 
         Button expand = new Button(this);
         expand.setText("MAZE BOT  +");
-        expand.setOnClickListener(v -> {
-            panel.removeAllViews();
-            showPanelContents();
-        });
+        expand.setOnClickListener(v -> expandPanel());
 
         panel.addView(expand);
+        minimized = true;
     }
 
-    private void showPanelContents() {
-        TextView title = new TextView(this);
-        title.setText("MAZE BOT RUNNER");
-        title.setTextColor(Color.WHITE);
-        panel.addView(title);
+    private void expandPanel() {
+        if (panel == null || !minimized) return;
+
+        panel.removeAllViews();
+
+        panel.setPadding(12, 8, 12, 8);
+        panel.setBackgroundColor(Color.rgb(30, 35, 45));
+
+        dragHandle = new TextView(this);
+        dragHandle.setText("MAZE BOT RUNNER  -  DRAG HERE");
+        dragHandle.setTextColor(Color.WHITE);
+        dragHandle.setTextSize(14);
+        dragHandle.setPadding(8, 12, 8, 12);
+
+        setupDragging();
+        panel.addView(dragHandle);
 
         addButton("START BOT", v -> {
             if (adjusting) hideSelection();
-            // Bot activation will be connected to BotController.
+            // BotController connection comes next.
         });
 
         addButton("STOP BOT", v -> {
-            // Stop command will be connected to BotController.
+            // BotController stop connection comes next.
         });
 
         addButton("ADJUST AREA", v -> showSelection());
-
+        addButton("DONE", v -> hideSelection());
         addButton("MINIMIZE", v -> minimizePanel());
+
+        minimized = false;
     }
 
     @Override
     public void onDestroy() {
         hideSelection();
 
-        if (panel != null && windowManager != null) {
+        if (panel != null && panel.getParent() != null) {
             try {
                 windowManager.removeView(panel);
             } catch (Exception ignored) {
             }
-            panel = null;
         }
 
+        panel = null;
         super.onDestroy();
     }
 
