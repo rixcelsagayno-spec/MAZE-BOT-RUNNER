@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">MAZE BOT RUNNER</string>
+    <string name="accessibility_description">Allows MAZE BOT RUNNER to tap screen coordinates after the user starts the bot.</string>
+</resources>
