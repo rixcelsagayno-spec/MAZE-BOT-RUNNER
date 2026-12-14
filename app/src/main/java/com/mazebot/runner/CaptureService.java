@@ -9,53 +9,87 @@ import android.media.*;
 import android.media.projection.*;
 import android.os.*;
 import android.util.DisplayMetrics;
+import android.util.Log;
+import android.view.WindowManager;
 
 import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CaptureService extends Service {
+
+    private static final String TAG = "MazeBotOCR";
+
     private MediaProjection projection;
     private ImageReader reader;
     private VirtualDisplay display;
     private TextRecognizer recognizer;
+
     private final AtomicBoolean processing = new AtomicBoolean(false);
     private Handler handler;
+
+    private static class DetectedNumber {
+        int value;
+        int centerX;
+        int centerY;
+
+        DetectedNumber(int value, int centerX, int centerY) {
+            this.value = value;
+            this.centerX = centerX;
+            this.centerY = centerY;
+        }
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
+
         handler = new Handler(Looper.getMainLooper());
-        recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+
+        recognizer = TextRecognition.getClient(
+                TextRecognizerOptions.DEFAULT_OPTIONS
+        );
 
         NotificationChannel channel = new NotificationChannel(
                 "maze_capture",
                 "Maze Bot screen capture",
                 NotificationManager.IMPORTANCE_LOW
         );
-        getSystemService(NotificationManager.class).createNotificationChannel(channel);
 
-        Notification n = new Notification.Builder(this, "maze_capture")
+        getSystemService(NotificationManager.class)
+                .createNotificationChannel(channel);
+
+        Notification notification = new Notification.Builder(this, "maze_capture")
                 .setContentTitle("MAZE BOT RUNNER")
                 .setContentText("Screen capture session active")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build();
 
-        startForeground(7, n);
+        startForeground(7, notification);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+
         if (intent == null) {
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        int resultCode = intent.getIntExtra("resultCode", Activity.RESULT_CANCELED);
+        int resultCode = intent.getIntExtra(
+                "resultCode",
+                Activity.RESULT_CANCELED
+        );
+
         Intent data = intent.getParcelableExtra("data");
 
         if (data == null || resultCode != Activity.RESULT_OK) {
@@ -63,8 +97,14 @@ public class CaptureService extends Service {
             return START_NOT_STICKY;
         }
 
-        projection = ((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE))
+        projection = ((MediaProjectionManager)
+                getSystemService(MEDIA_PROJECTION_SERVICE))
                 .getMediaProjection(resultCode, data);
+
+        if (projection == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         projection.registerCallback(new MediaProjection.Callback() {
             @Override
@@ -74,13 +114,33 @@ public class CaptureService extends Service {
             }
         }, handler);
 
-        DisplayMetrics dm = getResources().getDisplayMetrics();
+        DisplayMetrics dm = new DisplayMetrics();
+
+        WindowManager wm = (WindowManager)
+                getSystemService(Context.WINDOW_SERVICE);
+
+        if (wm == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        wm.getDefaultDisplay().getRealMetrics(dm);
+
         int width = dm.widthPixels;
         int height = dm.heightPixels;
         int density = dm.densityDpi;
 
-        reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
-        reader.setOnImageAvailableListener(r -> processLatestFrame(), handler);
+        reader = ImageReader.newInstance(
+                width,
+                height,
+                PixelFormat.RGBA_8888,
+                2
+        );
+
+        reader.setOnImageAvailableListener(
+                r -> processLatestFrame(),
+                handler
+        );
 
         display = projection.createVirtualDisplay(
                 "MazeBotCapture",
@@ -93,28 +153,45 @@ public class CaptureService extends Service {
                 handler
         );
 
+        Log.d(TAG, "Screen capture started: " + width + "x" + height);
+
         return START_NOT_STICKY;
     }
 
     private void processLatestFrame() {
-        if (!processing.compareAndSet(false, true)) return;
 
-        Image image = reader.acquireLatestImage();
+        if (!processing.compareAndSet(false, true)) {
+            return;
+        }
 
-        if (image == null) {
+        if (reader == null) {
             processing.set(false);
             return;
         }
 
+        Image image = null;
+        Bitmap padded = null;
+        Bitmap scanBitmap = null;
+
         try {
+            image = reader.acquireLatestImage();
+
+            if (image == null) {
+                processing.set(false);
+                return;
+            }
+
             Image.Plane plane = image.getPlanes()[0];
+
             ByteBuffer buffer = plane.getBuffer();
 
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
-            int rowPadding = rowStride - pixelStride * image.getWidth();
 
-            Bitmap padded = Bitmap.createBitmap(
+            int rowPadding =
+                    rowStride - pixelStride * image.getWidth();
+
+            padded = Bitmap.createBitmap(
                     image.getWidth() + rowPadding / pixelStride,
                     image.getHeight(),
                     Bitmap.Config.ARGB_8888
@@ -122,35 +199,182 @@ public class CaptureService extends Service {
 
             padded.copyPixelsFromBuffer(buffer);
 
-            Bitmap frame = Bitmap.createBitmap(
-                    padded, 0, 0, image.getWidth(), image.getHeight()
+            // Get the user's saved scan rectangle.
+            Rect scanArea = ScanAreaManager.toScreenRect(this);
+
+            // Keep the rectangle inside the captured screen.
+            scanArea.intersect(
+                    0,
+                    0,
+                    image.getWidth(),
+                    image.getHeight()
             );
 
-            padded.recycle();
+            if (scanArea.width() <= 0 || scanArea.height() <= 0) {
+                Log.w(TAG, "Invalid scan area. Adjust the scan rectangle.");
+                padded.recycle();
+                padded = null;
+                processing.set(false);
+                return;
+            }
 
-            InputImage input = InputImage.fromBitmap(frame, 0);
+            // Crop only the selected scan area.
+            scanBitmap = Bitmap.createBitmap(
+                    padded,
+                    scanArea.left,
+                    scanArea.top,
+                    scanArea.width(),
+                    scanArea.height()
+            );
+
+            if (scanBitmap != padded) {
+                padded.recycle();
+            }
+
+            padded = null;
+
+            // Image is no longer needed after making the bitmap.
+            image.close();
+            image = null;
+
+            final Bitmap bitmapForOCR = scanBitmap;
+            final int offsetX = scanArea.left;
+            final int offsetY = scanArea.top;
+
+            InputImage input = InputImage.fromBitmap(
+                    bitmapForOCR,
+                    0
+            );
 
             recognizer.process(input)
                     .addOnSuccessListener(result -> {
-                        android.util.Log.d(
-                                "MazeBotOCR",
-                                "Recognized blocks: " + result.getTextBlocks().size()
+
+                        List<DetectedNumber> numbers =
+                                new ArrayList<>();
+
+                        // Read individual OCR elements.
+                        for (Text.TextBlock block : result.getTextBlocks()) {
+
+                            for (Text.Line line : block.getLines()) {
+
+                                for (Text.Element element : line.getElements()) {
+
+                                    String valueText =
+                                            element.getText().trim();
+
+                                    // Accept only complete integer values.
+                                    if (!valueText.matches("\\d+")) {
+                                        continue;
+                                    }
+
+                                    try {
+                                        int value = Integer.parseInt(valueText);
+
+                                        Rect bounds = element.getBoundingBox();
+
+                                        if (bounds == null) {
+                                            continue;
+                                        }
+
+                                        // Convert crop coordinates to screen coordinates.
+                                        int centerX = offsetX +
+                                                bounds.centerX();
+
+                                        int centerY = offsetY +
+                                                bounds.centerY();
+
+                                        numbers.add(
+                                                new DetectedNumber(
+                                                        value,
+                                                        centerX,
+                                                        centerY
+                                                )
+                                        );
+
+                                    } catch (NumberFormatException e) {
+                                        Log.w(TAG, "Invalid number: " + valueText);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sort numbers from smallest to largest.
+                        Collections.sort(
+                                numbers,
+                                new Comparator<DetectedNumber>() {
+                                    @Override
+                                    public int compare(
+                                            DetectedNumber a,
+                                            DetectedNumber b
+                                    ) {
+                                        return Integer.compare(
+                                                a.value,
+                                                b.value
+                                        );
+                                    }
+                                }
                         );
+
+                        // Print the detected numbers and their positions.
+                        StringBuilder output = new StringBuilder();
+
+                        output.append("Detected numbers: ");
+
+                        if (numbers.isEmpty()) {
+                            output.append("NONE");
+                        } else {
+                            for (DetectedNumber number : numbers) {
+
+                                output.append(number.value)
+                                        .append("@(")
+                                        .append(number.centerX)
+                                        .append(",")
+                                        .append(number.centerY)
+                                        .append(") ");
+
+                            }
+                        }
+
+                        Log.d(TAG, output.toString());
+                    })
+                    .addOnFailureListener(error -> {
+                        Log.e(TAG, "OCR failed", error);
                     })
                     .addOnCompleteListener(task -> {
-                        frame.recycle();
+
+                        if (!bitmapForOCR.isRecycled()) {
+                            bitmapForOCR.recycle();
+                        }
+
                         processing.set(false);
                     });
 
+            scanBitmap = null;
+
         } catch (Exception e) {
-            android.util.Log.e("MazeBotOCR", "Frame processing failed", e);
+
+            Log.e(TAG, "Frame processing failed", e);
+
+            if (scanBitmap != null && !scanBitmap.isRecycled()) {
+                scanBitmap.recycle();
+            }
+
+            if (padded != null && !padded.isRecycled()) {
+                padded.recycle();
+            }
+
             processing.set(false);
+
         } finally {
-            image.close();
+
+            if (image != null) {
+                image.close();
+            }
         }
     }
 
     private void stopCapture() {
+
         if (display != null) {
             display.release();
             display = null;
@@ -169,8 +393,14 @@ public class CaptureService extends Service {
 
     @Override
     public void onDestroy() {
+
         stopCapture();
-        if (recognizer != null) recognizer.close();
+
+        if (recognizer != null) {
+            recognizer.close();
+            recognizer = null;
+        }
+
         super.onDestroy();
     }
 
