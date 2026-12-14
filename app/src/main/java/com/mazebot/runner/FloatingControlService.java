@@ -103,14 +103,15 @@ public class FloatingControlService extends Service {
         setupDragging(dragHandle);
         panel.addView(dragHandle);
 
-        addButton("START BOT", v -> {
-            if (adjusting) hideSelection();
-            // BotController connection comes next.
-        });
+       addButton("START BOT", v -> {
+    if (adjusting) hideSelection();
 
-        addButton("STOP BOT", v -> {
-            // BotController stop connection comes next.
-        });
+    BotController.start();
+});
+
+addButton("STOP BOT", v -> {
+    BotController.stop();
+});
 
         addButton("ADJUST AREA", v -> showSelection());
         addButton("DONE", v -> hideSelection());
