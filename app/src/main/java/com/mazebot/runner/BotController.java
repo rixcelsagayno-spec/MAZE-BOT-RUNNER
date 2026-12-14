@@ -3,8 +3,6 @@ package com.mazebot.runner;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -17,10 +15,9 @@ import java.util.Set;
 public final class BotController {
 
     private static final String TAG = "MazeBotController";
-    private static final Handler MAIN =
-            new Handler(Looper.getMainLooper());
 
     private static final long TAP_DURATION_MS = 60;
+    private static final long TAP_INTERVAL_MS = 150;
     private static final int MAX_VERIFY_ATTEMPTS = 3;
 
     public static final class Node {
@@ -40,6 +37,7 @@ public final class BotController {
     private enum State {
         STOPPED,
         SCANNING,
+        WAITING_FOR_GESTURE,
         WAITING_FOR_GREEN,
         FINISHED,
         ERROR
@@ -61,7 +59,7 @@ public final class BotController {
         lastTapTime = 0;
         state = State.SCANNING;
 
-        Log.d(TAG, "BOT STARTED - waiting for OCR");
+        Log.i(TAG, "BOT STARTED - waiting for OCR");
     }
 
     public static synchronized void stop() {
@@ -69,12 +67,38 @@ public final class BotController {
         target = null;
         completed.clear();
 
-        Log.d(TAG, "BOT STOPPED");
+        Log.i(TAG, "BOT STOPPED");
     }
 
     public static synchronized boolean isRunning() {
         return state == State.SCANNING
+                || state == State.WAITING_FOR_GESTURE
                 || state == State.WAITING_FOR_GREEN;
+    }
+
+    /**
+     * Called by BotAccessibilityService when a gesture
+     * has actually completed or has been cancelled.
+     */
+    public static synchronized void onTapGestureResult(
+            boolean success,
+            String message) {
+
+        if (state != State.WAITING_FOR_GESTURE) {
+            Log.w(TAG, "Ignoring gesture result: " + message);
+            return;
+        }
+
+        if (success) {
+            state = State.WAITING_FOR_GREEN;
+            verifyAttempts = 0;
+
+            Log.i(TAG, "TAP GESTURE COMPLETED: "
+                    + (target != null ? target.value : "unknown"));
+        } else {
+            state = State.ERROR;
+            Log.e(TAG, "TAP GESTURE FAILED: " + message);
+        }
     }
 
     public static synchronized void onFrame(
@@ -82,6 +106,10 @@ public final class BotController {
             Bitmap frame) {
 
         if (!isRunning() || frame == null || frame.isRecycled()) {
+            return;
+        }
+
+        if (state == State.WAITING_FOR_GESTURE) {
             return;
         }
 
@@ -115,18 +143,33 @@ public final class BotController {
         }
 
         state = State.FINISHED;
-        Log.d(TAG, "ALL DETECTED NODES COMPLETED");
+        target = null;
+
+        Log.i(TAG, "ALL DETECTED NODES COMPLETED");
     }
 
     private static void requestTap(Node node) {
+
         long now = System.currentTimeMillis();
 
-        if (now - lastTapTime < 150) {
+        if (now - lastTapTime < TAP_INTERVAL_MS) {
             return;
         }
 
         lastTapTime = now;
         verifyAttempts = 0;
+
+        if (!BotAccessibilityService.isConnected()) {
+            state = State.ERROR;
+            Log.e(TAG, "TAP FAILED: ACCESSIBILITY SERVICE NOT CONNECTED");
+            return;
+        }
+
+        // Set this before dispatching because the callback is asynchronous.
+        state = State.WAITING_FOR_GESTURE;
+
+        Log.i(TAG, "REQUESTING TAP: " + node.value
+                + " at " + node.centerX + ", " + node.centerY);
 
         boolean accepted = BotAccessibilityService.tap(
                 node.centerX,
@@ -134,27 +177,24 @@ public final class BotController {
                 TAP_DURATION_MS
         );
 
-        if (!accepted) {
+        if (!accepted && state == State.WAITING_FOR_GESTURE) {
             state = State.ERROR;
-            Log.e(TAG, "TAP NOT ACCEPTED - check Accessibility Service");
-            return;
+            Log.e(TAG, "TAP DISPATCH REJECTED");
         }
-
-        state = State.WAITING_FOR_GREEN;
-
-        Log.d(TAG, "TAP REQUESTED: " + node.value);
     }
 
     private static void verifyCurrentTarget(Bitmap frame) {
+
         if (target == null) {
             state = State.SCANNING;
             return;
         }
 
         if (isGreen(frame, target.bounds)) {
+
             completed.add(key(target));
 
-            Log.d(TAG, "GREEN VERIFIED: " + target.value);
+            Log.i(TAG, "GREEN VERIFIED: " + target.value);
 
             target = null;
             verifyAttempts = 0;
@@ -164,17 +204,18 @@ public final class BotController {
 
         verifyAttempts++;
 
+        Log.d(TAG, "GREEN VERIFICATION ATTEMPT "
+                + verifyAttempts + "/" + MAX_VERIFY_ATTEMPTS);
+
         if (verifyAttempts >= MAX_VERIFY_ATTEMPTS) {
             state = State.ERROR;
-            Log.e(TAG, "STOPPED: GREEN STATE NOT VERIFIED");
-            return;
-        }
 
-        Log.d(TAG, "Waiting for green verification: "
-                + verifyAttempts);
+            Log.e(TAG, "BOT STOPPED: GREEN STATE NOT VERIFIED");
+        }
     }
 
     private static boolean isGreen(Bitmap bitmap, Rect textBounds) {
+
         if (bitmap == null || bitmap.isRecycled()
                 || textBounds == null) {
             return false;
