@@ -1,4 +1,3 @@
-
 package com.mazebot.runner;
 
 import android.app.*;
@@ -40,18 +39,6 @@ public class CaptureService extends Service {
     private Handler handler;
     private long lastFrameTime = 0;
     private String lastDetectedResult = "";
-
-    private static class DetectedNumber {
-        int value;
-        int centerX;
-        int centerY;
-
-        DetectedNumber(int value, int centerX, int centerY) {
-            this.value = value;
-            this.centerX = centerX;
-            this.centerY = centerY;
-        }
-    }
 
     @Override
     public void onCreate() {
@@ -169,7 +156,6 @@ public class CaptureService extends Service {
 
         long now = SystemClock.elapsedRealtime();
 
-        // Limit OCR frequency to avoid unnecessary repeated work.
         if (now - lastFrameTime < OCR_INTERVAL_MS) {
             return;
         }
@@ -188,6 +174,7 @@ public class CaptureService extends Service {
         Image image = null;
         Bitmap padded = null;
         Bitmap scanBitmap = null;
+        Bitmap frameForBot = null;
 
         try {
             image = reader.acquireLatestImage();
@@ -231,7 +218,19 @@ public class CaptureService extends Service {
                 return;
             }
 
-            // OCR only the selected scan rectangle.
+            // Preserve a full-screen frame for green-state verification.
+            // Only make this copy while the bot is running.
+            if (BotController.isRunning()) {
+                frameForBot = Bitmap.createBitmap(
+                        padded,
+                        0,
+                        0,
+                        image.getWidth(),
+                        image.getHeight()
+                );
+            }
+
+            // OCR remains restricted to the selected scan rectangle.
             scanBitmap = Bitmap.createBitmap(
                     padded,
                     scanArea.left,
@@ -240,16 +239,15 @@ public class CaptureService extends Service {
                     scanArea.height()
             );
 
-            if (scanBitmap != padded) {
-                padded.recycle();
-            }
-
+            padded.recycle();
             padded = null;
 
             image.close();
             image = null;
 
             final Bitmap bitmapForOCR = scanBitmap;
+            final Bitmap verificationFrame = frameForBot;
+
             final int offsetX = scanArea.left;
             final int offsetY = scanArea.top;
 
@@ -261,59 +259,69 @@ public class CaptureService extends Service {
             recognizer.process(input)
                     .addOnSuccessListener(result -> {
 
-                        List<DetectedNumber> numbers =
+                        List<BotController.Node> nodes =
                                 new ArrayList<>();
 
                         for (Text.TextBlock block : result.getTextBlocks()) {
 
                             for (Text.Line line : block.getLines()) {
 
-                                for (Text.Element element : line.getElements()) {
+                                String lineText = line.getText().trim();
 
-                                    String valueText =
-                                            element.getText().trim();
+                                // Prefer the complete line when it is
+                                // one numeric value.
+                                if (lineText.matches("\\d+")) {
 
-                                    if (!valueText.matches("\\d+")) {
-                                        continue;
+                                    Rect bounds = line.getBoundingBox();
+
+                                    if (bounds != null) {
+                                        addNode(
+                                                nodes,
+                                                lineText,
+                                                bounds,
+                                                offsetX,
+                                                offsetY
+                                        );
                                     }
 
-                                    try {
-                                        int value = Integer.parseInt(valueText);
+                                } else {
 
-                                        Rect bounds = element.getBoundingBox();
+                                    // Otherwise inspect individual elements.
+                                    for (Text.Element element : line.getElements()) {
+
+                                        String valueText =
+                                                element.getText().trim();
+
+                                        if (!valueText.matches("\\d+")) {
+                                            continue;
+                                        }
+
+                                        Rect bounds =
+                                                element.getBoundingBox();
 
                                         if (bounds == null) {
                                             continue;
                                         }
 
-                                        int centerX = offsetX +
-                                                bounds.centerX();
-
-                                        int centerY = offsetY +
-                                                bounds.centerY();
-
-                                        numbers.add(
-                                                new DetectedNumber(
-                                                        value,
-                                                        centerX,
-                                                        centerY
-                                                )
+                                        addNode(
+                                                nodes,
+                                                valueText,
+                                                bounds,
+                                                offsetX,
+                                                offsetY
                                         );
-
-                                    } catch (NumberFormatException e) {
-                                        Log.w(TAG, "Invalid number: " + valueText);
                                     }
                                 }
                             }
                         }
 
                         Collections.sort(
-                                numbers,
-                                new Comparator<DetectedNumber>() {
+                                nodes,
+                                new Comparator<BotController.Node>() {
                                     @Override
                                     public int compare(
-                                            DetectedNumber a,
-                                            DetectedNumber b
+                                            BotController.Node a,
+                                            BotController.Node b
                                     ) {
                                         return Integer.compare(
                                                 a.value,
@@ -325,27 +333,37 @@ public class CaptureService extends Service {
 
                         StringBuilder output = new StringBuilder();
 
-                        for (DetectedNumber number : numbers) {
-                            output.append(number.value)
+                        for (BotController.Node node : nodes) {
+                            output.append(node.value)
                                     .append("@(")
-                                    .append(number.centerX)
+                                    .append(node.centerX)
                                     .append(",")
-                                    .append(number.centerY)
+                                    .append(node.centerY)
                                     .append(") ");
                         }
 
                         String resultText = output.toString().trim();
 
-                        // Log only when the detected result changes.
                         if (!resultText.equals(lastDetectedResult)) {
 
                             lastDetectedResult = resultText;
 
-                            if (numbers.isEmpty()) {
+                            if (nodes.isEmpty()) {
                                 Log.d(TAG, "NUMBERS: NONE");
                             } else {
                                 Log.d(TAG, "NUMBERS: " + resultText);
                             }
+                        }
+
+                        // Send the detected nodes and full-screen frame
+                        // to the controller while it is active.
+                        if (verificationFrame != null
+                                && BotController.isRunning()) {
+
+                            BotController.onFrame(
+                                    nodes,
+                                    verificationFrame
+                            );
                         }
                     })
                     .addOnFailureListener(error -> {
@@ -357,10 +375,16 @@ public class CaptureService extends Service {
                             bitmapForOCR.recycle();
                         }
 
+                        if (verificationFrame != null
+                                && !verificationFrame.isRecycled()) {
+                            verificationFrame.recycle();
+                        }
+
                         processing.set(false);
                     });
 
             scanBitmap = null;
+            frameForBot = null;
 
         } catch (Exception e) {
 
@@ -374,6 +398,10 @@ public class CaptureService extends Service {
                 padded.recycle();
             }
 
+            if (frameForBot != null && !frameForBot.isRecycled()) {
+                frameForBot.recycle();
+            }
+
             processing.set(false);
 
         } finally {
@@ -381,6 +409,38 @@ public class CaptureService extends Service {
             if (image != null) {
                 image.close();
             }
+        }
+    }
+
+    private void addNode(
+            List<BotController.Node> nodes,
+            String valueText,
+            Rect ocrBounds,
+            int offsetX,
+            int offsetY
+    ) {
+
+        try {
+            int value = Integer.parseInt(valueText);
+
+            // Convert OCR crop coordinates into actual screen coordinates.
+            Rect screenBounds = new Rect(ocrBounds);
+            screenBounds.offset(offsetX, offsetY);
+
+            int centerX = screenBounds.centerX();
+            int centerY = screenBounds.centerY();
+
+            nodes.add(
+                    new BotController.Node(
+                            value,
+                            centerX,
+                            centerY,
+                            screenBounds
+                    )
+            );
+
+        } catch (NumberFormatException e) {
+            Log.w(TAG, "Invalid number: " + valueText);
         }
     }
 
