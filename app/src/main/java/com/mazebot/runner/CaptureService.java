@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class CaptureService extends Service {
 
     private static final String TAG = "MazeBotOCR";
+    private static final long OCR_INTERVAL_MS = 100;
 
     private MediaProjection projection;
     private ImageReader reader;
@@ -35,7 +36,10 @@ public class CaptureService extends Service {
     private TextRecognizer recognizer;
 
     private final AtomicBoolean processing = new AtomicBoolean(false);
+
     private Handler handler;
+    private long lastFrameTime = 0;
+    private String lastDetectedResult = "";
 
     private static class DetectedNumber {
         int value;
@@ -68,9 +72,12 @@ public class CaptureService extends Service {
         getSystemService(NotificationManager.class)
                 .createNotificationChannel(channel);
 
-        Notification notification = new Notification.Builder(this, "maze_capture")
+        Notification notification = new Notification.Builder(
+                this,
+                "maze_capture"
+        )
                 .setContentTitle("MAZE BOT RUNNER")
-                .setContentText("Screen capture session active")
+                .setContentText("Fast OCR engine active")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build();
 
@@ -153,16 +160,25 @@ public class CaptureService extends Service {
                 handler
         );
 
-        Log.d(TAG, "Screen capture started: " + width + "x" + height);
+        Log.d(TAG, "FAST OCR READY: " + width + "x" + height);
 
         return START_NOT_STICKY;
     }
 
     private void processLatestFrame() {
 
+        long now = SystemClock.elapsedRealtime();
+
+        // Limit OCR frequency to avoid unnecessary repeated work.
+        if (now - lastFrameTime < OCR_INTERVAL_MS) {
+            return;
+        }
+
         if (!processing.compareAndSet(false, true)) {
             return;
         }
+
+        lastFrameTime = now;
 
         if (reader == null) {
             processing.set(false);
@@ -182,7 +198,6 @@ public class CaptureService extends Service {
             }
 
             Image.Plane plane = image.getPlanes()[0];
-
             ByteBuffer buffer = plane.getBuffer();
 
             int pixelStride = plane.getPixelStride();
@@ -199,10 +214,8 @@ public class CaptureService extends Service {
 
             padded.copyPixelsFromBuffer(buffer);
 
-            // Get the user's saved scan rectangle.
             Rect scanArea = ScanAreaManager.toScreenRect(this);
 
-            // Keep the rectangle inside the captured screen.
             scanArea.intersect(
                     0,
                     0,
@@ -211,14 +224,14 @@ public class CaptureService extends Service {
             );
 
             if (scanArea.width() <= 0 || scanArea.height() <= 0) {
-                Log.w(TAG, "Invalid scan area. Adjust the scan rectangle.");
+                Log.w(TAG, "Invalid scan area.");
                 padded.recycle();
                 padded = null;
                 processing.set(false);
                 return;
             }
 
-            // Crop only the selected scan area.
+            // OCR only the selected scan rectangle.
             scanBitmap = Bitmap.createBitmap(
                     padded,
                     scanArea.left,
@@ -233,7 +246,6 @@ public class CaptureService extends Service {
 
             padded = null;
 
-            // Image is no longer needed after making the bitmap.
             image.close();
             image = null;
 
@@ -252,7 +264,6 @@ public class CaptureService extends Service {
                         List<DetectedNumber> numbers =
                                 new ArrayList<>();
 
-                        // Read individual OCR elements.
                         for (Text.TextBlock block : result.getTextBlocks()) {
 
                             for (Text.Line line : block.getLines()) {
@@ -262,7 +273,6 @@ public class CaptureService extends Service {
                                     String valueText =
                                             element.getText().trim();
 
-                                    // Accept only complete integer values.
                                     if (!valueText.matches("\\d+")) {
                                         continue;
                                     }
@@ -276,7 +286,6 @@ public class CaptureService extends Service {
                                             continue;
                                         }
 
-                                        // Convert crop coordinates to screen coordinates.
                                         int centerX = offsetX +
                                                 bounds.centerX();
 
@@ -298,7 +307,6 @@ public class CaptureService extends Service {
                             }
                         }
 
-                        // Sort numbers from smallest to largest.
                         Collections.sort(
                                 numbers,
                                 new Comparator<DetectedNumber>() {
@@ -315,30 +323,33 @@ public class CaptureService extends Service {
                                 }
                         );
 
-                        // Print the detected numbers and their positions.
                         StringBuilder output = new StringBuilder();
 
-                        output.append("Detected numbers: ");
-
-                        if (numbers.isEmpty()) {
-                            output.append("NONE");
-                        } else {
-                            for (DetectedNumber number : numbers) {
-
-                                output.append(number.value)
-                                        .append("@(")
-                                        .append(number.centerX)
-                                        .append(",")
-                                        .append(number.centerY)
-                                        .append(") ");
-
-                            }
+                        for (DetectedNumber number : numbers) {
+                            output.append(number.value)
+                                    .append("@(")
+                                    .append(number.centerX)
+                                    .append(",")
+                                    .append(number.centerY)
+                                    .append(") ");
                         }
 
-                        Log.d(TAG, output.toString());
+                        String resultText = output.toString().trim();
+
+                        // Log only when the detected result changes.
+                        if (!resultText.equals(lastDetectedResult)) {
+
+                            lastDetectedResult = resultText;
+
+                            if (numbers.isEmpty()) {
+                                Log.d(TAG, "NUMBERS: NONE");
+                            } else {
+                                Log.d(TAG, "NUMBERS: " + resultText);
+                            }
+                        }
                     })
                     .addOnFailureListener(error -> {
-                        Log.e(TAG, "OCR failed", error);
+                        Log.e(TAG, "OCR FAILED", error);
                     })
                     .addOnCompleteListener(task -> {
 
@@ -353,7 +364,7 @@ public class CaptureService extends Service {
 
         } catch (Exception e) {
 
-            Log.e(TAG, "Frame processing failed", e);
+            Log.e(TAG, "FRAME PROCESSING ERROR", e);
 
             if (scanBitmap != null && !scanBitmap.isRecycled()) {
                 scanBitmap.recycle();
