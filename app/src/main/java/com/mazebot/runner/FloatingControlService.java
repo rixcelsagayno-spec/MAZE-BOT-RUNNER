@@ -1,5 +1,7 @@
+
 package com.mazebot.runner;
 
+import android.app.AlertDialog;
 import android.app.Service;
 import android.content.Intent;
 import android.graphics.Color;
@@ -76,7 +78,7 @@ public class FloatingControlService extends Service {
         panel.setBackgroundColor(Color.rgb(30, 35, 45));
 
         dragHandle = new TextView(this);
-        dragHandle.setText("MAZE BOT RUNNER  -  DRAG HERE");
+        dragHandle.setText("MAZE BOT RUNNER - DRAG HERE");
         dragHandle.setTextColor(Color.WHITE);
         dragHandle.setTextSize(14);
         dragHandle.setPadding(8, 12, 8, 12);
@@ -85,9 +87,7 @@ public class FloatingControlService extends Service {
         panel.addView(dragHandle);
 
         addButton("START BOT", v -> {
-            if (adjusting) {
-                hideSelection();
-            }
+            if (adjusting) hideSelection();
             // BotController connection comes next.
         });
 
@@ -96,10 +96,9 @@ public class FloatingControlService extends Service {
         });
 
         addButton("ADJUST AREA", v -> showSelection());
-
         addButton("DONE", v -> hideSelection());
-
         addButton("MINIMIZE", v -> minimizePanel());
+        addButton("CLOSE X", v -> confirmClose());
 
         panelParams = createParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -181,7 +180,6 @@ public class FloatingControlService extends Service {
             windowManager.addView(selectionView, selectionParams);
             adjusting = true;
 
-            // Re-add panel last so it stays above the selection overlay.
             if (panel.getParent() != null) {
                 windowManager.removeView(panel);
                 windowManager.addView(panel, panelParams);
@@ -212,10 +210,15 @@ public class FloatingControlService extends Service {
         panel.removeAllViews();
 
         Button expand = new Button(this);
-        expand.setText("MAZE BOT  +");
+        expand.setText("MAZE BOT +");
         expand.setOnClickListener(v -> expandPanel());
-
         panel.addView(expand);
+
+        Button close = new Button(this);
+        close.setText("CLOSE X");
+        close.setOnClickListener(v -> confirmClose());
+        panel.addView(close);
+
         minimized = true;
     }
 
@@ -228,7 +231,7 @@ public class FloatingControlService extends Service {
         panel.setBackgroundColor(Color.rgb(30, 35, 45));
 
         dragHandle = new TextView(this);
-        dragHandle.setText("MAZE BOT RUNNER  -  DRAG HERE");
+        dragHandle.setText("MAZE BOT RUNNER - DRAG HERE");
         dragHandle.setTextColor(Color.WHITE);
         dragHandle.setTextSize(14);
         dragHandle.setPadding(8, 12, 8, 12);
@@ -248,8 +251,35 @@ public class FloatingControlService extends Service {
         addButton("ADJUST AREA", v -> showSelection());
         addButton("DONE", v -> hideSelection());
         addButton("MINIMIZE", v -> minimizePanel());
+        addButton("CLOSE X", v -> confirmClose());
 
         minimized = false;
+    }
+
+    private void confirmClose() {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("MAZE BOT RUNNER")
+                .setMessage(
+                        "Are you sure you want to close the floating controls?"
+                )
+                .setNegativeButton("CANCEL", (d, which) -> {
+                    d.dismiss();
+                })
+                .setPositiveButton("YES, CLOSE", (d, which) -> {
+                    stopSelf();
+                })
+                .setCancelable(true)
+                .create();
+
+        if (dialog.getWindow() != null) {
+            int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+
+            dialog.getWindow().setType(type);
+        }
+
+        dialog.show();
     }
 
     @Override
